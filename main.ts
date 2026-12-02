@@ -139,7 +139,7 @@ function settle(n: number, clues: Int16Array, off: number, k: number): number {
     }
   }
 
-  if (wantProb && !capped) {
+  if (!capped) {
     bwd.fill(0, 0, cells);
     bwd[n * stride + k] = 1;
     for (let i = n - 1; i >= 0; i--) {
@@ -235,7 +235,6 @@ function settle(n: number, clues: Int16Array, off: number, k: number): number {
       scratch[i] = -1;
       lastProb[i] = 0;
     } else if (!f && !e) return -1;
-    else if (!wantProb) lastProb[i] = 0.5;
   }
   return total;
 }
@@ -304,6 +303,12 @@ function solvePuzzle(width: number, height: number, rowClues: number[][], colClu
   let qt = 0;
   let applying = -1;
   let nodes = 0;
+  let nodeLimit = 40_000;
+  let ceiling = 1e15;
+  let assignLevel = 0;
+  let conflictAt = 0;
+  let budgetHit = false;
+  const cellLevel = new Int16Array(N);
 
   function enqueue(id: number): void {
     if (inQ[id]) return;
@@ -332,6 +337,7 @@ function solvePuzzle(width: number, height: number, rowClues: number[][], colClu
     if (cur === v) return true;
     if (cur !== 0) return false;
     grid[p] = v;
+    cellLevel[p] = assignLevel;
     stack[sp++] = p;
     const y = (p / W) | 0;
     const x = p - y * W;
@@ -408,6 +414,23 @@ function solvePuzzle(width: number, height: number, rowClues: number[][], colClu
     return isRow ? idx : H + idx;
   }
 
+  function lineMaxLevel(isRow: boolean, idx: number, n: number): number {
+    let c = 0;
+    if (isRow) {
+      const b = idx * W;
+      for (let i = 0; i < n; i++) {
+        const p = b + i;
+        if (grid[p] !== 0 && cellLevel[p]! > c) c = cellLevel[p]!;
+      }
+    } else {
+      for (let i = 0; i < n; i++) {
+        const p = i * W + idx;
+        if (grid[p] !== 0 && cellLevel[p]! > c) c = cellLevel[p]!;
+      }
+    }
+    return c;
+  }
+
   function solveLine(id: number): boolean {
     probDirty[id] = 0;
     const { isRow, idx, n, off, k } = loadLine(id);
@@ -427,19 +450,28 @@ function solvePuzzle(width: number, height: number, rowClues: number[][], colClu
       key = clueKey(n);
       const hit = caches[id]!.get(key);
       if (hit !== undefined) {
-        if (hit === null) return false;
+        if (hit === null) {
+          conflictAt = lineMaxLevel(isRow, idx, n);
+          return false;
+        }
         for (let i = 0; i < n; i++) {
           scratch[i] = hit.d[i]!;
           lastProb[i] = hit.p[i]!;
         }
         lineWays[id] = hit.w;
         writeProbs(isRow, idx, n);
-        return applyScratch(isRow, idx, n);
+        const prev = assignLevel;
+        assignLevel = lineMaxLevel(isRow, idx, n);
+        const ok = applyScratch(isRow, idx, n);
+        assignLevel = prev;
+        if (!ok) conflictAt = lineMaxLevel(isRow, idx, n);
+        return ok;
       }
     }
     const res = settle(n, clues, off, k);
     if (res < 0) {
       if (useCache) caches[id]!.set(key, null);
+      conflictAt = lineMaxLevel(isRow, idx, n);
       return false;
     }
     if (useCache) {
@@ -453,7 +485,12 @@ function solvePuzzle(width: number, height: number, rowClues: number[][], colClu
     }
     lineWays[id] = res;
     writeProbs(isRow, idx, n);
-    return applyScratch(isRow, idx, n);
+    const prev = assignLevel;
+    assignLevel = lineMaxLevel(isRow, idx, n);
+    const ok = applyScratch(isRow, idx, n);
+    assignLevel = prev;
+    if (!ok) conflictAt = lineMaxLevel(isRow, idx, n);
+    return ok;
   }
 
   function propagate(): boolean {
@@ -477,8 +514,37 @@ function solvePuzzle(width: number, height: number, rowClues: number[][], colClu
     return propagate();
   }
 
-  function bestCell(): { p: number; v: number; e: number } {
-    let bestLine = -1;
+  function logit(p: number): number {
+    const x = p < 1e-4 ? 1e-4 : p > 1 - 1e-4 ? 1 - 1e-4 : p;
+    return Math.log(x / (1 - x));
+  }
+
+  /** Global pick: tightest lines, cell with the strongest row/column agreement. */
+  function pickCombined(): { p: number; v: number; mag: number } {
+    let p = -1;
+    let v = 1;
+    let best = -1;
+    for (let i = 0; i < N; i++) {
+      if (grid[i] !== 0) continue;
+      const y = (i / W) | 0;
+      const x = i - y * W;
+      const lo = logit(rowProb[i]!) + logit(colProb[i]!);
+      const mag = lo < 0 ? -lo : lo;
+      const rw = lineWays[y]!;
+      const cw = lineWays[H + x]!;
+      const tw = rw < cw ? rw : cw;
+      const score = mag * 1000 + 8000 / Math.log(tw + 2);
+      if (score > best || (score === best && (p < 0 || i < p))) {
+        best = score;
+        p = i;
+        v = lo >= 0 ? 1 : -1;
+      }
+    }
+    return { p, v, mag: best };
+  }
+
+  function tightestLine(): number {
+    let best = -1;
     let bestW = Infinity;
     let bestUnk = 1e9;
     for (let id = 0; id < lines; id++) {
@@ -488,35 +554,73 @@ function solvePuzzle(width: number, height: number, rowClues: number[][], colClu
       if (w < bestW || (w === bestW && unk < bestUnk)) {
         bestW = w;
         bestUnk = unk;
-        bestLine = id;
+        best = id;
       }
     }
-    if (bestLine < 0) return { p: -1, v: 1, e: 1 };
-    const info = loadLine(bestLine);
-    wantProb = true;
-    const res = settle(info.n, clues, info.off, info.k);
-    wantProb = false;
-    let p = -1;
-    let v = 1;
-    let e = 2;
-    let bucket = 999;
-    let cross = Infinity;
-    for (let i = 0; i < info.n; i++) {
-      const pos = info.isRow ? info.idx * W + i : i * W + info.idx;
-      if (grid[pos] !== 0) continue;
-      const pr = res < 0 ? 0.5 : lastProb[i]!;
-      const dist = pr < 0.5 ? pr : 1 - pr;
-      const bkt = Math.round(dist * 100);
-      const cw = info.isRow ? lineWays[H + i]! : lineWays[(pos / W) | 0]!;
-      if (bkt < bucket || (bkt === bucket && (cw < cross || (cw === cross && (p < 0 || pos < p))))) {
-        bucket = bkt;
-        cross = cw;
-        e = dist;
-        p = pos;
-        v = pr >= 0.5 ? 1 : -1;
+    return best;
+  }
+
+  function listPatterns(n: number, off: number, k: number, limit: number): Int8Array[] | null {
+    const stride = k + 1;
+    const total = ways[n * stride + k]!;
+    if (!(total >= 1) || total > limit) return null;
+    const pat = new Int8Array(n);
+    const out: Int8Array[] = [];
+    const rec = (i: number, j: number): boolean => {
+      if (out.length > limit) return false;
+      if (i === n) {
+        if (j === k) {
+          const c = new Int8Array(n);
+          for (let t = 0; t < n; t++) c[t] = pat[t]!;
+          out.push(c);
+        }
+        return out.length <= limit;
+      }
+      if (good[i * stride + j] !== 1) return true;
+      if (scratch[i] !== 1 && i + 1 <= n && good[(i + 1) * stride + j] === 1) {
+        pat[i] = -1;
+        if (!rec(i + 1, j)) return false;
+      }
+      if (j < k) {
+        const L = clues[off + j]!;
+        const end = i + L;
+        if (end <= n) {
+          let blocked = false;
+          for (let t = i; t < end; t++) if (scratch[t] === -1) blocked = true;
+          if (!blocked) {
+            let ni = -1;
+            if (end === n) {
+              if (j + 1 === k && good[n * stride + k] === 1) ni = n;
+            } else if (scratch[end] !== 1 && good[(end + 1) * stride + j + 1] === 1) ni = end + 1;
+            if (ni >= 0) {
+              for (let t = i; t < end; t++) pat[t] = 1;
+              if (end < n) pat[end] = -1;
+              if (!rec(ni, j + 1)) return false;
+            }
+          }
+        }
+      }
+      return true;
+    };
+    if (!rec(0, 0) || out.length === 0 || out.length > limit) return null;
+    return out;
+  }
+
+  function applyPat(isRow: boolean, idx: number, pat: Int8Array, n: number): boolean {
+    if (isRow) {
+      const b = idx * W;
+      for (let i = 0; i < n; i++) {
+        const v = pat[i]!;
+        if (grid[b + i] !== v && !setCell(b + i, v)) return false;
+      }
+    } else {
+      for (let i = 0; i < n; i++) {
+        const pos = i * W + idx;
+        const v = pat[i]!;
+        if (grid[pos] !== v && !setCell(pos, v)) return false;
       }
     }
-    return { p, v, e };
+    return true;
   }
 
   function pickOld(): { p: number; v: number } {
@@ -589,38 +693,168 @@ function solvePuzzle(width: number, height: number, rowClues: number[][], colClu
     return false;
   }
 
+  let shallowLeft = 0;
+
+  function shallowProbe(rounds: number): boolean {
+    const topP = new Int32Array(8);
+    const topS = new Float64Array(8);
+    for (let round = 0; round < rounds && shallowLeft > 0; round++) {
+      let ntop = 0;
+      for (let i = 0; i < N; i++) {
+        if (grid[i] !== 0) continue;
+        const y = (i / W) | 0;
+        const x = i - y * W;
+        const lo = logit(rowProb[i]!) + logit(colProb[i]!);
+        const mag = lo < 0 ? -lo : lo;
+        const rw = lineWays[y]!;
+        const cw = lineWays[H + x]!;
+        const tw = rw < cw ? rw : cw;
+        const score = mag * 1000 + 8000 / Math.log(tw + 2);
+        if (ntop < 8) {
+          topP[ntop] = i;
+          topS[ntop] = score;
+          ntop++;
+        } else {
+          let worst = 0;
+          for (let t = 1; t < 8; t++) if (topS[t]! < topS[worst]!) worst = t;
+          if (score > topS[worst]!) {
+            topS[worst] = score;
+            topP[worst] = i;
+          }
+        }
+      }
+      if (ntop === 0) return true;
+      let forced = false;
+      for (let t = 0; t < ntop && shallowLeft > 0; t++) {
+        const i = topP[t]!;
+        if (grid[i] !== 0) continue;
+        shallowLeft--;
+        const r = probeOne(i);
+        if (r < 0) return false;
+        if (r > 0) {
+          forced = true;
+          break;
+        }
+      }
+      if (!forced) return true;
+      if (!propagate() || !refreshProbs()) return false;
+    }
+    return true;
+  }
+
+  function branchPatterns(lineId: number, depth: number): boolean | null {
+    const info = loadLine(lineId);
+    const res = settle(info.n, clues, info.off, info.k);
+    if (res < 0) {
+      conflictAt = lineMaxLevel(info.isRow, info.idx, info.n);
+      return false;
+    }
+    if (res > 60) return null;
+    const pats = listPatterns(info.n, info.off, info.k, 60);
+    if (!pats) return null;
+    const scores = new Float64Array(pats.length);
+    for (let pi = 0; pi < pats.length; pi++) {
+      const pat = pats[pi]!;
+      let s = 0;
+      for (let i = 0; i < info.n; i++) {
+        const cross = info.isRow ? colProb[info.idx * W + i]! : rowProb[i * W + info.idx]!;
+        const pr = pat[i] === 1 ? cross : 1 - cross;
+        s += Math.round((pr < 0 ? 0 : pr > 1 ? 1 : pr) * 1000);
+      }
+      scores[pi] = s;
+    }
+    const ord = new Int32Array(pats.length);
+    for (let i = 0; i < pats.length; i++) ord[i] = i;
+    ord.sort((a, b) => {
+      const d = scores[b]! - scores[a]!;
+      if (d !== 0) return d < 0 ? -1 : 1;
+      const pa = pats[a]!;
+      const pb = pats[b]!;
+      for (let i = 0; i < info.n; i++) {
+        if (pa[i] !== pb[i]) return (pb[i]! - pa[i]!) || 0;
+      }
+      return a - b;
+    });
+    const npat = ord.length;
+    const dead = new Uint8Array(npat);
+    const slices = depth < 5 ? [500, 2500] : [1e15];
+    let relevant = false;
+    for (let s = 0; s < slices.length; s++) {
+      const slice = slices[s]!;
+      for (let t = 0; t < npat; t++) {
+        if (dead[t] || budgetHit) continue;
+        if (nodes > nodeLimit) {
+          budgetHit = true;
+          break;
+        }
+        const pat = pats[ord[t]!]!;
+        assignLevel = depth + 1;
+        const base = sp;
+        const before = nodes;
+        const saved = ceiling;
+        const cap = nodes + slice;
+        ceiling = cap < saved ? cap : saved;
+        const ok = applyPat(info.isRow, info.idx, pat, info.n) && search(depth + 1);
+        ceiling = saved;
+        undo(base);
+        if (ok) return true;
+        if (budgetHit) return false;
+        if (conflictAt < depth + 1) return false;
+        relevant = true;
+        if (nodes - before < slice) dead[t] = 1;
+      }
+    }
+    if (relevant) conflictAt = depth;
+    return false;
+  }
+
   function search(depth: number): boolean {
-    if (nodes++ > NODE_BUDGET) return false;
+    if (budgetHit) return false;
+    if (nodes > ceiling) return false;
+    if (nodes++ > nodeLimit) {
+      budgetHit = true;
+      return false;
+    }
     const mark = sp;
+    assignLevel = depth;
     if (!propagate() || !refreshProbs()) {
       undo(mark);
       return false;
     }
-    while (true) {
-      const b = bestCell();
-      if (b.p < 0) return true;
-      if (b.e > 0.015) break;
-      const base = sp;
-      const bad = !(setCell(b.p, -b.v) && propagate());
-      undo(base);
-      if (!refreshProbs()) {
+    if (depth <= 2 && shallowLeft > 0) {
+      if (!shallowProbe(2)) {
         undo(mark);
-        return false;
-      }
-      if (!bad) break;
-      if (!(setCell(b.p, b.v) && propagate() && refreshProbs())) {
-        undo(mark);
+        if (!budgetHit && conflictAt > depth) conflictAt = depth;
         return false;
       }
     }
-    const b = bestCell();
+    const line = tightestLine();
+    if (line >= 0 && lineWays[line]! <= 60 && lineWays[line]! >= 1) {
+      const branched = branchPatterns(line, depth);
+      if (branched !== null) {
+        if (!branched) undo(mark);
+        return branched;
+      }
+    }
+    const b = pickCombined();
     if (b.p < 0) return true;
+    let relevant = false;
     for (let t = 0; t < 2; t++) {
+      if (budgetHit) break;
       const v = t === 0 ? b.v : -b.v;
+      assignLevel = depth + 1;
       const base = sp;
-      if (setCell(b.p, v) && search(depth + 1)) return true;
+      const ok = setCell(b.p, v) && search(depth + 1);
       undo(base);
+      if (ok) return true;
+      if (budgetHit) break;
+      if (conflictAt < depth + 1) {
+        undo(mark);
+        return false;
+      }
+      relevant = true;
     }
+    if (relevant && !budgetHit && conflictAt >= depth + 1) conflictAt = depth;
     undo(mark);
     return false;
   }
@@ -729,9 +963,73 @@ function solvePuzzle(width: number, height: number, rowClues: number[][], colClu
   for (let i = 0; i < N; i++) if (grid[i] === 0) unkLeft++;
   lineWays.fill(WAYCAP);
   for (let id = 0; id < lines; id++) enqueue(id);
+  function greedyLds(root: number, attempts: number): boolean {
+    const decided: number[] = [];
+    const margin: number[] = [];
+    const replay = (flipA: number, flipB: number): boolean => {
+      undo(root);
+      clearQueue();
+      assignLevel = 0;
+      if (!propagate() || !refreshProbs()) return false;
+      let step = 0;
+      while (step <= N) {
+        let forced = true;
+        while (forced) {
+          forced = false;
+          const b = pickCombined();
+          if (b.p < 0) return true;
+          const lo = logit(rowProb[b.p]!) + logit(colProb[b.p]!);
+          const mag = lo < 0 ? -lo : lo;
+          if (mag < 1.2) break;
+          const base = sp;
+          const bad = !(setCell(b.p, -b.v) && propagate());
+          undo(base);
+          clearQueue();
+          if (!refreshProbs()) return false;
+          if (!bad) break;
+          if (!(setCell(b.p, b.v) && propagate() && refreshProbs())) return false;
+          forced = true;
+        }
+        const b = pickCombined();
+        if (b.p < 0) return true;
+        let v = b.v;
+        if (step === flipA || step === flipB) v = -b.v;
+        if (flipA < 0) {
+          decided.push(b.p);
+          const lo = logit(rowProb[b.p]!) + logit(colProb[b.p]!);
+          margin.push(lo < 0 ? -lo : lo);
+        }
+        assignLevel = 1;
+        if (!setCell(b.p, v) || !propagate()) return false;
+        step++;
+      }
+      return false;
+    };
+    if (replay(-1, -2)) return true;
+    const ord: number[] = [];
+    for (let i = 0; i < decided.length; i++) ord.push(i);
+    ord.sort((a, b) => (margin[a]! < margin[b]! ? -1 : margin[a]! > margin[b]! ? 1 : a - b));
+    const limit = attempts < ord.length ? attempts : ord.length;
+    for (let t = 0; t < limit; t++) {
+      if (replay(ord[t]!, -2)) return true;
+    }
+    // Two flips among the least confident decisions.
+    undo(root);
+    return false;
+  }
+
   const skipOld = unkLeft > 1500;
   if (skipOld) {
-    if (!propagate() || !search(0)) return null;
+    const root = sp;
+    if (!greedyLds(root, 0)) {
+      undo(root);
+      clearQueue();
+      nodeLimit = 50_000;
+      shallowLeft = 600;
+      nodes = 0;
+      budgetHit = false;
+      if (!propagate() || !search(0)) return null;
+    }
   } else if (!searchOld(0)) {
     undo(0);
     clearQueue();
